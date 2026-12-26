@@ -28,7 +28,7 @@
 		confirming = {
 			title: `Pair ${p.c.serial || '(unknown serial)'} to ${pair.puckLabel(p.pk)}?`,
 			body: [
-				`Puck slot ${p.slot} · controller slot ${p.cslot + 1}${p.wireless ? ` (wireless, via ${pair.puckLabel(p.pk)})` : ' (over USB)'}.`,
+				`Puck slot ${p.slot + 1} · controller slot ${p.cslot + 1}${p.wireless ? ` (wireless, via ${pair.puckLabel(pair.puckById(p.c.via!.puckId))})` : ' (over USB)'}.`,
 				`Controller name: ${p.cname || '(none)'} · Puck name: ${p.pname || '(none)'}`,
 				'The puck stores the pairing, the controller stores it back, then the controller reboots into wireless.' +
 					(p.wireless ? '' : ' Keep the controller plugged in until it finishes.'),
@@ -41,7 +41,7 @@
 	function askUnpairPuckSlot(pk: PairPuck, i: number) {
 		const rec = pk.ifaces[i].rec;
 		confirming = {
-			title: `Unpair ${pair.puckLabel(pk)} slot ${i} (${recName(rec) || 'empty'})?`,
+			title: `Unpair ${pair.puckLabel(pk)} slot ${i + 1} (${recName(rec) || 'empty'})?`,
 			body: [
 				'This clears the PUCK\u2019s side only \u2014 the controller still remembers this puck. Unpair it on the controller too to forget it completely.',
 			],
@@ -112,6 +112,10 @@
 	function commitRename() {
 		if (!renaming) return;
 		const { kind, id, slot, name } = renaming;
+		if (name.trim() !== name || !/^[ -~]{1,15}$/.test(name)) {
+			pair.statusText = 'Use 1–15 printable ASCII characters without spaces at either end.';
+			return;
+		}
 		renaming = null;
 		if (kind === 'puck') void pair.renamePuckSlot(id, slot, name);
 		else void pair.renameCtrlSlot(id, slot, name);
@@ -224,7 +228,7 @@
 								>
 							{/if}
 							<span class="text-xs">
-								Slot {i} —
+								Slot {i + 1} —
 								{#if f.rec}
 									{recName(f.rec) || '(unnamed)'}
 								{:else}
@@ -433,7 +437,7 @@
 					{#if selPk}
 						{#each selPk.ifaces as f, i (i)}
 							<option value={i} disabled={!!f.rec}
-								>Slot {i}{f.rec ? ` (used: ${recName(f.rec) || 'unnamed'})` : ' (free)'}</option
+								>Slot {i + 1}{f.rec ? ` (used: ${recName(f.rec) || 'unnamed'})` : ' (free)'}</option
 							>
 						{/each}
 					{/if}
@@ -446,7 +450,9 @@
 						<option value="" disabled>— add a controller first —</option>
 					{/if}
 					{#each m.ctrls as c (c.id)}
-						<option value={c.id}>{pair.ctrlLabel(c)}</option>
+						<option value={c.id} disabled={!!selPk && pair.alreadyPaired(selPk, c)}
+							>{pair.ctrlLabel(c)}{selPk && pair.alreadyPaired(selPk, c) ? ' (already paired)' : ''}</option
+						>
 					{/each}
 				</select>
 			</label>
@@ -478,10 +484,10 @@
 			<span class="text-app-muted text-xs" class:opacity-0={!pair.statusText}>{pair.statusText || '—'}</span>
 		</div>
 		<p class="text-app-muted mt-3 text-xs">
-			New pairings get a random key and are named after each device's serial; the Rename buttons re-name them
-			afterwards. Unpairing clears <strong>one side only</strong>. After pairing to a <em>second</em> puck, power-cycle
-			the controller and hold <strong>RB</strong> (slot 1) or <strong>LB</strong> (slot 2) with A + Steam to choose which
-			puck it joins.
+			New pairings use device serials as names. Use Rename to change a name. Unpairing clears <strong
+				>one side only</strong
+			>. After pairing to a <em>second</em> puck, power-cycle the controller and hold <strong>RB</strong> (slot 1) or
+			<strong>LB</strong> (slot 2) with A + Steam to choose which puck it joins.
 		</p>
 	</Panel>
 

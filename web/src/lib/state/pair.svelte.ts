@@ -426,7 +426,7 @@ class PairState {
 					this.dropPuck(pk, 'went away');
 					return;
 				}
-				logs.info(`pair: ${this.puckLabel(pk)} slot ${i} read failed — ${(e as Error)?.message ?? e}`);
+				logs.info(`pair: ${this.puckLabel(pk)} slot ${i + 1} read failed — ${(e as Error)?.message ?? e}`);
 			}
 		}
 		this.touch();
@@ -485,7 +485,7 @@ class PairState {
 					};
 					this.ctrls.push(c);
 					logs.info(
-						`pair: controller connected wirelessly to ${this.puckLabel(pk)} slot ${s} — added as a wireless source`,
+						`pair: controller connected wirelessly to ${this.puckLabel(pk)} slot ${s + 1} — added as a wireless source`,
 					);
 					await this.readCtrl(c);
 				}
@@ -508,7 +508,10 @@ class PairState {
 				budget,
 				check: (b, o) => b.length > o + 3,
 			});
-			if (s) c.serial = pairText(Array.from(s.b.slice(s.o + 3)));
+			if (!s || s.b[s.o + 2] !== 1) throw new Error('Controller identity unavailable. Refresh and try again.');
+			const serial = pairText(Array.from(s.b.slice(s.o + 3)));
+			if (!serial || (c.serial && serial !== c.serial)) throw new Error('Controller changed. Remove and add it again.');
+			c.serial = serial;
 			// Which of the controller's two bond slots is selected (user/wireless_transport: 2/3).
 			const t = await this.feQuery(c.dev!, 1, PAIR_OP.readSetting, zstr('user/wireless_transport'), {
 				delay,
@@ -529,7 +532,7 @@ class PairState {
 				const r = await this.feQuery(c.dev!, 1, PAIR_OP.readSetting, zstr(PAIR_BOND_NAMES[i]), {
 					delay,
 					budget,
-					check: (b, o) => (b[o + 1] === 0 || b[o + 1] === 24) && b.length > o + 1,
+					check: (b, o) => (b[o + 1] === 0 || b[o + 1] === 24) && b.length >= o + 2 + b[o + 1],
 				});
 				c.slots[i] = null;
 				if (!r) continue;
@@ -541,7 +544,7 @@ class PairState {
 				}
 			}
 			// A missing record must never be treated as a free slot.
-			if (answered !== 2) c.readFail = true;
+			if (answered !== 2 || !t) c.readFail = true;
 			this.touch();
 			return true;
 		} catch (e) {
@@ -735,7 +738,7 @@ class PairState {
 							try {
 								real = await this.feQuery(sd, 1, PAIR_OP.readSetting, zstr(PAIR_BOND_NAMES[0]), {
 									budget: 900,
-									check: (b, o) => (b[o + 1] === 0 || b[o + 1] === 24) && b.length > o + 1,
+									check: (b, o) => (b[o + 1] === 0 || b[o + 1] === 24) && b.length >= o + 2 + b[o + 1],
 								});
 							} catch {
 								/* treat as not-a-pad */
@@ -797,6 +800,47 @@ class PairState {
 
 	// ---- pairing ----
 
+	alreadyPaired(pk: PairPuck, c: PairCtrl): boolean {
+		return c.via?.puckId === pk.id || pk.ifaces.some((f) => f.rec && c.slots.some((r) => r && sameBondKey(f.rec!, r)));
+	}
+
+	private async verifyReceiver(pk: PairPuck, slot: number, expected: number[] | null) {
+		const dev = pk.ifaces[slot].dev;
+		const id = await this.feQuery(dev, 2, PAIR_OP.identity, [1]);
+		if (!pk.serial || !id || id.b[id.o + 2] !== 1 || pairText(Array.from(id.b.slice(id.o + 3))) !== pk.serial) {
+			throw new Error('Receiver changed or unavailable. Refresh before retrying.');
+		}
+		const current = await this.readSlotRec(dev);
+		if (!current || current.some((x, i) => x !== (expected?.[i] ?? 0)))
+			throw new Error('Receiver slot changed or unreadable. Refresh before retrying.');
+	}
+
+	private async verifyController(c: PairCtrl, expected: (number[] | null)[]) {
+		if (
+			!c.dev ||
+			!c.serial ||
+			!(await this.readCtrl(c)) ||
+			c.readFail ||
+			expected.some((row, i) => (row ? !c.slots[i] || row.some((v, j) => v !== c.slots[i]![j]) : !!c.slots[i]))
+		)
+			throw new Error('Controller slots changed or unreadable. Check both devices before retrying.');
+	}
+
+	private async editController(c: PairCtrl, edits: [number, number[] | null][]) {
+		if (!c.dev || c.readFail) throw new Error('Read both controller slots first.');
+		const expected = c.slots.slice();
+		await this.verifyController(c, expected);
+		for (const [slot, record] of edits) {
+			const nm = zstr(PAIR_BOND_NAMES[slot]);
+			await this.feSet(c.dev, 1, PAIR_OP.stageBond, [...nm, ...(record ?? new Array(24).fill(0))]);
+			await sleep(80);
+			await this.feSet(c.dev, 1, PAIR_OP.commitBond, nm);
+			await sleep(150);
+			expected[slot] = record;
+			await this.verifyController(c, expected);
+		}
+	}
+
 	/**
 	 * Resolve the form selections into a concrete plan (slots, fresh random key,
 	 * names). The UI confirms the devices and slots without displaying secrets.
@@ -810,12 +854,13 @@ class PairState {
 				error:
 					this.formPuckSlot === 'auto'
 						? 'all four puck slots are used — unpair one first'
-						: `puck slot ${slot} is not available`,
+						: `puck slot ${slot + 1} is not available`,
 			};
 		}
 		const c = this.ctrlById(+this.formCtrl);
 		if (!c) return { error: 'add or pick a controller first' };
-		if (c.readFail) return { error: 'refresh both controller slots before pairing' };
+		if (c.readFail || !c.serial || !pk.serial) return { error: 'Refresh both devices before pairing.' };
+		if (this.alreadyPaired(pk, c)) return { error: 'Already paired. Move the controller pairing instead.' };
 		let cslot = this.formCtrlSlot === 'auto' ? c.slots.findIndex((r) => !r) : +this.formCtrlSlot;
 		if (!Number.isInteger(cslot) || cslot < 0 || cslot > 1 || c.slots[cslot]) {
 			return {
@@ -845,11 +890,13 @@ class PairState {
 		const { pk, slot, c, cslot, key, cname, pname } = plan;
 		this.busy = true;
 		this.say('pairing…');
+		let error = '';
 		try {
-			const current = await this.readSlotRec(pk.ifaces[slot].dev);
-			if (!current || current.some(Boolean) || !(await this.readCtrl(c)) || c.readFail || c.slots[cslot]) {
-				throw new Error('Slots changed or unavailable. Refresh both devices before pairing.');
-			}
+			await this.verifyReceiver(pk, slot, null);
+			if (c.serial !== cname || pk.serial !== pname || !key.some(Boolean)) throw new Error('Pairing details changed.');
+			await this.verifyController(c, c.slots.slice());
+			if (c.slots[cslot] || this.alreadyPaired(pk, c))
+				throw new Error('Controller slot unavailable. Refresh both devices.');
 			// 1) puck side: 0xA2 writes the slot's record (Steam's own pairing
 			//    write), verified by reading it back.
 			const rec = [...key, ...ser16(cname)];
@@ -858,26 +905,19 @@ class PairState {
 			const back = await this.readSlotRec(pk.ifaces[slot].dev);
 			const ok = back && rec.every((x, i) => x === back[i]);
 			logs.info(
-				`pair: ${this.puckLabel(pk)} slot ${slot} <- controller ${cname || c.serial || '?'}${
+				`pair: ${this.puckLabel(pk)} slot ${slot + 1} <- controller ${cname || c.serial || '?'}${
 					ok ? ' (verified)' : ' (readback MISMATCH — re-read to confirm)'
 				}`,
 			);
 			if (!ok) throw new Error('Puck verification failed. Controller unchanged.');
 			// 2) controller side: 0xEE stages the bond under esb/bond[_2], 0xEF
 			//    commits. Direct over USB, or wirelessly through the relay.
-			const nm = zstr(PAIR_BOND_NAMES[cslot]);
-			await this.feSet(c.dev!, 1, PAIR_OP.stageBond, [...nm, ...key, ...ser16(pname)]);
-			await sleep(80);
-			await this.feSet(c.dev!, 1, PAIR_OP.commitBond, nm);
-			await sleep(150);
-			if (!(await this.readCtrl(c)) || c.readFail || !c.slots[cslot] || !sameBondKey(c.slots[cslot]!, rec)) {
-				throw new Error('Controller readback failed. Check both devices before retrying.');
-			}
+			await this.editController(c, [[cslot, [...key, ...ser16(pname)]]]);
 			// 3) reboot into wireless so it picks up the new bond -- same tail as scpair/pairtui.
 			await this.feSet(c.dev!, 1, PAIR_OP.reboot, WIRELESS_REBOOT_MAGIC);
 			c.freshReboot = Date.now();
 			this.say('paired — controller rebooting into wireless');
-			logs.info(`pair: done — ${this.puckLabel(pk)} slot ${slot} <-> controller slot ${cslot + 1}`);
+			logs.info(`pair: done — ${this.puckLabel(pk)} slot ${slot + 1} <-> controller slot ${cslot + 1}`);
 			if (plan.wireless) {
 				logs.info(
 					`pair: to join the NEW puck first, power-cycle the controller holding RB (slot 1) or LB (slot 2) + A + Steam`,
@@ -887,7 +927,7 @@ class PairState {
 			}
 		} catch (e) {
 			logs.error(`pair FAILED — ${(e as Error)?.message ?? e}`);
-			this.say(`failed — ${(e as Error)?.message ?? e}`);
+			error = 'Pairing failed. ' + ((e as Error)?.message ?? e);
 			if (PairState.dead(e)) {
 				if (c.via) {
 					const pk2 = this.puckById(c.via.puckId);
@@ -899,6 +939,10 @@ class PairState {
 			await this.refreshAll().catch((e) =>
 				logs.error(`pair: post-pair refresh failed — ${(e as Error)?.message ?? e}`),
 			);
+			if (error) {
+				this.say(error);
+				return;
+			}
 			this.say(
 				plan.wireless
 					? 'paired — the controller is rebooting into wireless'
@@ -915,15 +959,21 @@ class PairState {
 		const pk = this.puckById(puckId);
 		const rec = pk?.ifaces[slot]?.rec;
 		if (!pk || !rec) {
-			this.say(`slot ${slot} is empty`);
+			this.say(`slot ${slot + 1} is empty`);
 			return;
 		}
 		this.busy = true;
 		try {
-			await this.feSet(pk.ifaces[slot].dev, 2, PAIR_OP.writeSlot, [...rec.slice(0, 8), ...ser16(name)]);
-			logs.info(`pair: renamed ${this.puckLabel(pk)} slot ${slot} -> ${name || '(none)'}`);
+			await this.verifyReceiver(pk, slot, rec);
+			const next = [...rec.slice(0, 8), ...ser16(name)];
+			await this.feSet(pk.ifaces[slot].dev, 2, PAIR_OP.writeSlot, next);
+			await sleep(80);
+			await this.verifyReceiver(pk, slot, next);
+			logs.info(`pair: renamed ${this.puckLabel(pk)} slot ${slot + 1} -> ${name || '(none)'}`);
 			await this.refreshPuck(pk);
+			this.say('Pairing change verified.');
 		} catch (e) {
+			this.say('Could not verify the change. ' + ((e as Error)?.message ?? e));
 			logs.error(`pair: rename failed — ${(e as Error)?.message ?? e}`);
 			if (PairState.dead(e)) this.dropPuck(pk, 'went away');
 		} finally {
@@ -938,11 +988,18 @@ class PairState {
 		if (!pk) return;
 		this.busy = true;
 		try {
-			await this.feSet(pk.ifaces[slot].dev, 2, PAIR_OP.writeSlot, new Array(24).fill(0)); // 24 zeros = clear
-			logs.info(`pair: cleared ${this.puckLabel(pk)} slot ${slot}`);
+			const rec = pk.ifaces[slot]?.rec;
+			if (!rec) throw new Error('Receiver slot empty.');
+			await this.verifyReceiver(pk, slot, rec);
+			await this.feSet(pk.ifaces[slot].dev, 2, PAIR_OP.writeSlot, new Array(24).fill(0));
+			await sleep(80);
+			await this.verifyReceiver(pk, slot, null);
+			logs.info(`pair: cleared ${this.puckLabel(pk)} slot ${slot + 1}`);
 			await this.refreshPuck(pk);
 			await this.syncAllWireless();
+			this.say('Pairing change verified.');
 		} catch (e) {
+			this.say('Could not verify the change. ' + ((e as Error)?.message ?? e));
 			logs.error(`pair: unpair failed — ${(e as Error)?.message ?? e}`);
 			if (PairState.dead(e)) this.dropPuck(pk, 'went away');
 		} finally {
@@ -961,13 +1018,12 @@ class PairState {
 		}
 		this.busy = true;
 		try {
-			const nm = zstr(PAIR_BOND_NAMES[slot]);
-			await this.feSet(c.dev, 1, PAIR_OP.stageBond, [...nm, ...rec.slice(0, 8), ...ser16(name)]);
-			await sleep(60);
-			await this.feSet(c.dev, 1, PAIR_OP.commitBond, nm);
+			await this.editController(c, [[slot, [...rec.slice(0, 8), ...ser16(name)]]]);
 			logs.info(`pair: renamed controller slot ${slot + 1} puck -> ${name || '(none)'}`);
-			if (!this.recentReboot(c)) await this.readCtrl(c);
+
+			this.say('Pairing change verified.');
 		} catch (e) {
+			this.say('Could not verify the change. ' + ((e as Error)?.message ?? e));
 			logs.error(`pair: rename failed — ${(e as Error)?.message ?? e}`);
 			if (PairState.dead(e)) this.dropCtrl(c, 'went away');
 		} finally {
@@ -982,13 +1038,12 @@ class PairState {
 		if (!c?.dev) return;
 		this.busy = true;
 		try {
-			const nm = zstr(PAIR_BOND_NAMES[slot]);
-			await this.feSet(c.dev, 1, PAIR_OP.stageBond, [...nm, ...new Array(24).fill(0)]); // 24 zeros = wipe
-			await sleep(60);
-			await this.feSet(c.dev, 1, PAIR_OP.commitBond, nm);
+			await this.editController(c, [[slot, null]]);
 			logs.info(`pair: cleared controller slot ${slot + 1}`);
-			if (!this.recentReboot(c)) await this.readCtrl(c);
+
+			this.say('Pairing change verified.');
 		} catch (e) {
+			this.say('Could not verify the change. ' + ((e as Error)?.message ?? e));
 			logs.error(`pair: unpair failed — ${(e as Error)?.message ?? e}`);
 			if (PairState.dead(e)) this.dropCtrl(c, 'went away');
 		} finally {
@@ -1016,21 +1071,17 @@ class PairState {
 		}
 		this.busy = true;
 		try {
-			for (const [dst, rec] of [
+			await this.editController(c, [
 				[to, a],
 				[from, b],
-			] as const) {
-				const nm = zstr(PAIR_BOND_NAMES[dst]);
-				await this.feSet(c.dev, 1, PAIR_OP.stageBond, [...nm, ...(rec ?? new Array(24).fill(0))]);
-				await sleep(60);
-				await this.feSet(c.dev, 1, PAIR_OP.commitBond, nm);
-				await sleep(60);
-			}
+			]);
 			logs.info(
 				`pair: swapped controller slots — ${recName(a) || 'empty'} (slot ${from + 1}) <-> ${recName(b) || 'empty'} (slot ${to + 1}); reboot the controller to apply`,
 			);
-			if (!this.recentReboot(c)) await this.readCtrl(c);
+
+			this.say('Pairing change verified.');
 		} catch (e) {
+			this.say('Could not verify the change. ' + ((e as Error)?.message ?? e));
 			logs.error(`pair: swap failed — ${(e as Error)?.message ?? e}`);
 			if (PairState.dead(e)) this.dropCtrl(c, 'went away');
 		} finally {
