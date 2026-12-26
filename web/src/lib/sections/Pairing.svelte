@@ -2,8 +2,7 @@
 	import PlusIcon from '@lucide/svelte/icons/plus';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import { pair, type PairCtrl, type PairPlan, type PairPuck } from '$lib/state/pair.svelte';
-	import { recKeyHex, recName } from '$lib/protocol/hid';
-	import { hexEnc } from '$lib/protocol/backup';
+	import { recName } from '$lib/protocol/hid';
 	import { device } from '$lib/state/device.svelte';
 	import Panel from '$lib/components/Panel.svelte';
 	import InfoPopover from '$lib/components/InfoPopover.svelte';
@@ -15,10 +14,6 @@
 	let confirming = $state<ConfirmSpec | null>(null);
 	/** An open inline rename editor, keyed by puck/ctrl id + slot. */
 	let renaming = $state<{ kind: 'puck' | 'ctrl'; id: number; slot: number; name: string } | null>(null);
-
-	function hexOf(b: number[]) {
-		return hexEnc(b);
-	}
 
 	// ---- confirm dialogs (the old panel used window.confirm; a dialog keeps the
 	// browser responsive -- these writes ride the same USB/HID bus as the poll) ----
@@ -35,7 +30,6 @@
 			body: [
 				`Puck slot ${p.slot} · controller slot ${p.cslot + 1}${p.wireless ? ` (wireless, via ${pair.puckLabel(p.pk)})` : ' (over USB)'}.`,
 				`Controller name: ${p.cname || '(none)'} · Puck name: ${p.pname || '(none)'}`,
-				`Pairing key: ${hexOf(p.key)} (random)`,
 				'The puck stores the pairing, the controller stores it back, then the controller reboots into wireless.' +
 					(p.wireless ? '' : ' Keep the controller plugged in until it finishes.'),
 			],
@@ -233,7 +227,6 @@
 								Slot {i} —
 								{#if f.rec}
 									{recName(f.rec) || '(unnamed)'}
-									<span class="text-app-muted font-mono">key {recKeyHex(f.rec)}</span>
 								{:else}
 									<span class="text-app-muted">empty</span>
 								{/if}
@@ -366,7 +359,6 @@
 								Slot {i + 1} —
 								{#if rec}
 									{recName(rec) || '(unnamed puck)'}
-									<span class="text-app-muted font-mono">key {recKeyHex(rec)}</span>
 								{:else if c.readFail}
 									<span class="text-app-muted">couldn't read — hit Refresh once the controller answers</span>
 								{:else}
@@ -440,7 +432,9 @@
 					</option>
 					{#if selPk}
 						{#each selPk.ifaces as f, i (i)}
-							<option value={i}>Slot {i}{f.rec ? ` (used: ${recName(f.rec) || 'unnamed'})` : ' (free)'}</option>
+							<option value={i} disabled={!!f.rec}
+								>Slot {i}{f.rec ? ` (used: ${recName(f.rec) || 'unnamed'})` : ' (free)'}</option
+							>
 						{/each}
 					{/if}
 				</select>
@@ -464,7 +458,7 @@
 					</option>
 					{#if selC}
 						{#each [0, 1] as i (i)}
-							<option value={i}
+							<option value={i} disabled={!!selC.slots[i] || selC.readFail}
 								>Slot {i + 1}{selC.slots[i] ? ` (used: ${recName(selC.slots[i]) || 'unnamed'})` : ' (free)'}</option
 							>
 						{/each}

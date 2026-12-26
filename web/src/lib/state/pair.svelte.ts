@@ -26,7 +26,6 @@ import {
 	hasVendorCollection,
 	pairText,
 	randKey,
-	recKeyHex,
 	recName,
 	sameBondKey,
 	ser16,
@@ -315,7 +314,7 @@ class PairState {
 				logs.info(`pair: interface skipped — ${why}`);
 				continue;
 			}
-			ifaces.push({ dev: d, rec });
+			ifaces.push({ dev: d, rec: rec?.slice(0, 8).some(Boolean) ? rec : null });
 		}
 		if (!ifaces.length) {
 			const detail = skipped.length
@@ -420,7 +419,7 @@ class PairState {
 			const f = pk.ifaces[i];
 			try {
 				const rec = await this.readSlotRec(f.dev);
-				if (rec !== null) f.rec = rec;
+				if (rec !== null) f.rec = rec.slice(0, 8).some(Boolean) ? rec : null;
 				if (await this.slotLinked(f.dev)) pk.linked.push(i);
 			} catch (e) {
 				if (PairState.dead(e)) {
@@ -538,12 +537,11 @@ class PairState {
 				if (r.b[r.o + 1] > 0) {
 					const rec = Array.from(r.b.slice(r.o + 2, r.o + 2 + Math.min(r.b[r.o + 1], 24)));
 					while (rec.length < 24) rec.push(0);
-					if (rec.some((x) => x)) c.slots[i] = rec; // all-zero record = empty slot
+					if (rec.slice(0, 8).some(Boolean)) c.slots[i] = rec; // all-zero record = empty slot
 				}
 			}
-			// Neither bond read got ANY reply: say so in the row instead of
-			// pretending both slots are empty.
-			if (!answered) c.readFail = true;
+			// A missing record must never be treated as a free slot.
+			if (answered !== 2) c.readFail = true;
 			this.touch();
 			return true;
 		} catch (e) {
@@ -801,29 +799,29 @@ class PairState {
 
 	/**
 	 * Resolve the form selections into a concrete plan (slots, fresh random key,
-	 * names). The UI confirms the plan, then calls doPair() -- the key it shows
-	 * in the dialog is the one that gets written.
+	 * names). The UI confirms the devices and slots without displaying secrets.
 	 */
 	planPair(): { error: string } | { plan: PairPlan } {
 		const pk = this.puckById(+this.formPuck);
 		if (!pk) return { error: 'add a puck first' };
 		let slot = this.formPuckSlot === 'auto' ? pk.ifaces.findIndex((f) => !f.rec) : +this.formPuckSlot;
-		if (slot < 0) {
+		if (!Number.isInteger(slot) || !pk.ifaces[slot] || pk.ifaces[slot].rec) {
 			return {
 				error:
 					this.formPuckSlot === 'auto'
-						? 'all four puck slots are used — unpair one, or pick a slot to overwrite'
+						? 'all four puck slots are used — unpair one first'
 						: `puck slot ${slot} is not available`,
 			};
 		}
 		const c = this.ctrlById(+this.formCtrl);
 		if (!c) return { error: 'add or pick a controller first' };
+		if (c.readFail) return { error: 'refresh both controller slots before pairing' };
 		let cslot = this.formCtrlSlot === 'auto' ? c.slots.findIndex((r) => !r) : +this.formCtrlSlot;
-		if (cslot < 0) {
+		if (!Number.isInteger(cslot) || cslot < 0 || cslot > 1 || c.slots[cslot]) {
 			return {
 				error:
 					this.formCtrlSlot === 'auto'
-						? 'both controller slots are used — unpair one side, or pick a slot to overwrite'
+						? 'both controller slots are used — unpair one first'
 						: `controller slot ${cslot + 1} is not available`,
 			};
 		}
@@ -848,6 +846,10 @@ class PairState {
 		this.busy = true;
 		this.say('pairing…');
 		try {
+			const current = await this.readSlotRec(pk.ifaces[slot].dev);
+			if (!current || current.some(Boolean) || !(await this.readCtrl(c)) || c.readFail || c.slots[cslot]) {
+				throw new Error('Slots changed or unavailable. Refresh both devices before pairing.');
+			}
 			// 1) puck side: 0xA2 writes the slot's record (Steam's own pairing
 			//    write), verified by reading it back.
 			const rec = [...key, ...ser16(cname)];
@@ -856,10 +858,11 @@ class PairState {
 			const back = await this.readSlotRec(pk.ifaces[slot].dev);
 			const ok = back && rec.every((x, i) => x === back[i]);
 			logs.info(
-				`pair: ${this.puckLabel(pk)} slot ${slot} <- controller ${cname || c.serial || '?'} key ${hexOf(key)}${
+				`pair: ${this.puckLabel(pk)} slot ${slot} <- controller ${cname || c.serial || '?'}${
 					ok ? ' (verified)' : ' (readback MISMATCH — re-read to confirm)'
 				}`,
 			);
+			if (!ok) throw new Error('Puck verification failed. Controller unchanged.');
 			// 2) controller side: 0xEE stages the bond under esb/bond[_2], 0xEF
 			//    commits. Direct over USB, or wirelessly through the relay.
 			const nm = zstr(PAIR_BOND_NAMES[cslot]);
@@ -867,11 +870,14 @@ class PairState {
 			await sleep(80);
 			await this.feSet(c.dev!, 1, PAIR_OP.commitBond, nm);
 			await sleep(150);
+			if (!(await this.readCtrl(c)) || c.readFail || !c.slots[cslot] || !sameBondKey(c.slots[cslot]!, rec)) {
+				throw new Error('Controller readback failed. Check both devices before retrying.');
+			}
 			// 3) reboot into wireless so it picks up the new bond -- same tail as scpair/pairtui.
 			await this.feSet(c.dev!, 1, PAIR_OP.reboot, WIRELESS_REBOOT_MAGIC);
 			c.freshReboot = Date.now();
 			this.say('paired — controller rebooting into wireless');
-			logs.info(`pair: done — ${this.puckLabel(pk)} slot ${slot} <-> controller slot ${cslot + 1} (key ${hexOf(key)})`);
+			logs.info(`pair: done — ${this.puckLabel(pk)} slot ${slot} <-> controller slot ${cslot + 1}`);
 			if (plan.wireless) {
 				logs.info(
 					`pair: to join the NEW puck first, power-cycle the controller holding RB (slot 1) or LB (slot 2) + A + Steam`,
@@ -1000,7 +1006,7 @@ class PairState {
 	async swapCtrlSlots(ctrlId: number, from: number) {
 		if (this.busy) return;
 		const c = this.ctrlById(ctrlId);
-		if (!c?.dev) return;
+		if (!c?.dev || c.readFail) return;
 		const to = 1 - from;
 		const a = c.slots[from];
 		const b = c.slots[to];
