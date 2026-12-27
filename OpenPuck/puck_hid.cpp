@@ -494,7 +494,8 @@ static void handleSet(int slot, uint8_t rid, hid_report_type_t type,
 		// probe answered "still connected" and contradicted the disconnect we just pushed).
 		S.resp[2] = (slot >= 0 && slot < NSLOT && !g_xbox &&
 			     g_slot[slot].used && !slotPoweringOff(slot) &&
-			     ((millis() - g_connReplyMs[slot] < 500) ||
+			     ((g_connReplyMs[slot] != 0 &&
+			       millis() - g_connReplyMs[slot] < 500) ||
 			      rfChannelHandoffHostGrace(slot))) ?
 				    0x02 :
 				    0x01;
@@ -984,7 +985,8 @@ void SteamPuckController::task()
 		// otherwise a stray dying reply bounces conn true -> a phantom 0x79=02 that Steam reads as a reconnect
 		// and answers by re-running its connect config (the "reappears for a split second").
 		bool conn = !slotPoweringOff(s) &&
-			    ((millis() - g_connReplyMs[s] < 300) ||
+			    ((g_connReplyMs[s] != 0 &&
+			      millis() - g_connReplyMs[s] < 300) ||
 			     rfChannelHandoffHostGrace(s));
 		// 0x79 connection state: on edge, then repeated every 750ms ONLY until Steam reacts (its first OUTPUT/
 		// settings write after the edge -- g_steamAliveMs). The real puck sends 0x79 ONCE, edge-triggered; an
@@ -1058,8 +1060,18 @@ void SteamPuckController::task()
 			last43[s] = millis();
 		}
 	}
-	// Reset edge state for slots that are no longer used/ready (so a re-bond sees a fresh edge).
+	// Reset edge state for slots that are no longer used, or when the bus itself went away (so a
+	// re-bond, or a replug onto a different host, sees a fresh connect edge).
+	//
+	// This must NOT key on hid[s].ready(): that is not "the interface exists", it is "the endpoint is
+	// not busy" (tud_ready() && !busy), and usb_tx.cpp keeps a streaming slot's endpoint busy until the
+	// host polls it. On a slot pushing 0x45 at 250Hz that made this loop clear usbConn[] almost every
+	// pass; the next pass then read conn != usbConn[s] as a FRESH CONNECT EDGE and pushed another
+	// 0x79=02, bypassing the 750ms resend gate (that gate only guards the non-edge branch). Measured at
+	// ~730 0x79/s on the connected slot -- exactly the unconditional resend the comment above warns
+	// about, and self-reinforcing, since each extra send keeps the endpoint busier still.
+	const bool mounted = USBDevice.mounted();
 	for (int s = 0; s < NSLOT; s++)
-		if (!g_slot[s].used || !hid[s].ready())
+		if (!g_slot[s].used || !mounted)
 			usbConn[s] = false;
 }

@@ -1,243 +1,100 @@
-name: Release
+name: Stage firmware and mirror published releases
 
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - '[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: New Couchside firmware version (for example 0.9.41)
+        required: true
+        type: string
   release:
-    types:
-      - published
+    types: [published]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  bump-version-tag:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Tag next patch version
-        run: |
-          set -eu
-          git fetch --force --tags origin
-          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-
-          if git tag --points-at "$GITHUB_SHA" | grep -Eq "$SEMVER_RE"; then
-            echo "semver tag already exists on this commit; skipping bump"
-            echo "Tag already present on ${GITHUB_SHA}; release build runs from the tag event." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-
-          LAST="$(
-            git tag --list \
-              | grep -E "$SEMVER_RE" \
-              | sort -V \
-              | tail -n1 || true
-          )"
-
-          if [ -z "$LAST" ]; then
-            # Seed semver history at the requested public baseline.
-            NEXT="0.9.1"
-          else
-            MAJOR="${LAST%%.*}"
-            REST="${LAST#*.}"
-            MINOR="${REST%%.*}"
-            PATCH="${LAST##*.}"
-            NEXT="${MAJOR}.${MINOR}.$((PATCH + 1))"
-          fi
-
-          git tag "$NEXT" "$GITHUB_SHA"
-          git push origin "$NEXT"
-
-  build-release:
-    if: github.event_name == 'release' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+  stage:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
-      SEMVER_RE: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-
+      VERSION: ${{ inputs.version }}
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Validate pushed tag is semver
-        if: github.event_name == 'push'
+      - name: Check version against this fork's tags
         run: |
-          echo "${GITHUB_REF_NAME}" | grep -Eq "${SEMVER_RE}"
+          mapfile -t tags < <(git tag --list | grep -Ex '[0-9]+\.[0-9]+\.[0-9]+')
+          python3 tools/release_uf2.py check-version "$VERSION" "${tags[@]}"
 
-      - name: Resolve release version
-        id: release_version
-        run: |
-          if [ "${{ github.event_name }}" = "release" ]; then
-            VERSION="${{ github.event.release.tag_name }}"
-          else
-            VERSION="${GITHUB_REF_NAME}"
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Arduino CLI
-        uses: arduino/setup-arduino-cli@v2
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: arduino/setup-arduino-cli@v2
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
 
-      - name: Install adafruit-nrfutil
-        run: pip install adafruit-nrfutil
-
       - name: Install Adafruit nRF52 core
         run: |
+          pip install adafruit-nrfutil
           arduino-cli config init --overwrite
           arduino-cli config set board_manager.additional_urls https://adafruit.github.io/arduino-board-index/package_adafruit_index.json
           arduino-cli core update-index
-          arduino-cli core install adafruit:nrf52
+          arduino-cli core install adafruit:nrf52@1.7.0
 
-      - name: Generate version header
-        env:
-          OPK_BUILD_VERSION: ${{ steps.release_version.outputs.version }}
-        run: ./gen_version.sh
-
-      - name: Compile OpenPuck
+      - name: Build the standard receiver image only
         run: |
+          OPK_BUILD_VERSION="$VERSION" ./gen_version.sh
+          grep -Fx '#define OPK_GIT_DIRTY 0' OpenPuck/git_version.h
           mkdir -p build/openpuck build/cache/openpuck
-          make build BUILD_PATH=build/cache/openpuck OUTPUT_DIR=build/openpuck
+          make uf2 EXTRA_FLAGS=-DOPK_FACTORY_RESET=0
+          python3 tools/release_uf2.py stage "$VERSION" "$(git rev-parse --short=8 HEAD)" \
+            build/openpuck/OpenPuck.ino.uf2 release_assets
 
-      - name: Generate UF2 (standard)
-        run: ./gen_uf2.sh build/openpuck/OpenPuck.ino.hex build/openpuck/OpenPuck.ino.uf2
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OpenPuck-${{ inputs.version }}-standard
+          path: release_assets/
+          if-no-files-found: error
 
-      - name: Compile ReversePuckFirmware
-        run: |
-          mkdir -p build/reversepuck build/cache/reversepuck
-          make reversepuck BUILD_PATH=build/cache/reversepuck OUTPUT_DIR=build/reversepuck
+  # A release is published manually with the hardware-tested bytes. The panel
+  # needs a CORS-readable copy and must never receive a second build of the tag.
+  mirror:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
-      - name: Generate UF2 (ReversePuckFirmware)
-        run: ./gen_uf2.sh build/reversepuck/ReversePuckFirmware.ino.hex build/reversepuck/ReversePuckFirmware.ino.uf2
-
-      - name: Compile recovery build
-        run: |
-          mkdir -p build/openpuck-recovery build/cache/openpuck-recovery
-          make build-recovery BUILD_PATH=build/cache/openpuck-recovery OUTPUT_DIR=build/openpuck-recovery
-
-      - name: Generate UF2 (recovery)
-        run: ./gen_uf2.sh build/openpuck-recovery/OpenPuck.ino.hex build/openpuck-recovery/OpenPuck.ino.uf2
-
-      - name: Collect artifacts
+      - name: Download the published image and checksum
         env:
-          VERSION: ${{ steps.release_version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p release_assets
+          python3 tools/release_uf2.py check-version "$VERSION"
+          test "$(git rev-parse "refs/tags/$VERSION^{commit}")" = "$GITHUB_SHA"
+          gh release download "$VERSION" -D release_assets \
+            -p "OpenPuck-$VERSION-standard.uf2" -p SHA256SUMS.txt
 
-          find build/openpuck build/openpuck-recovery \
-            -maxdepth 1 -type f \
-            \( -name '*.uf2' -o -name '*.hex' \) \
-            -print | while read -r f; do
-            # Keep only the extension; the arduino base name (OpenPuck.ino.*)
-            # is redundant once we prefix with OpenPuck-<version>-<flavor>.
-            ext="${f##*.}"
-            dir="$(basename "$(dirname "$f")")"
-            if [ "$dir" = "openpuck-recovery" ]; then
-              flavor="factory-reset"
-            else
-              flavor="standard"
-            fi
-            cp "$f" "release_assets/OpenPuck-${VERSION}-${flavor}.${ext}"
-          done
-
-          find build/reversepuck \
-            -maxdepth 1 -type f \
-            \( -name '*.uf2' -o -name '*.hex' \) \
-            -print | while read -r f; do
-            ext="${f##*.}"
-            cp "$f" "release_assets/ReversePuckFirmware-${VERSION}.${ext}"
-          done
-          test -n "$(find release_assets -maxdepth 1 -type f -print -quit)"
-          ls -la release_assets
-
-      - name: Publish artifacts to the GitHub Release
-        # NEVER rewrite an existing release's notes, title or pre-release flag. This job also runs on
-        # `release: published`, i.e. right after a human wrote release notes in the UI (or marked the
-        # release as a pre-release) -- rewriting the release here would throw that away. So: upload the
-        # assets onto an existing release, and only author a default title/body when we are the ones
-        # creating the release (a bare semver tag push, no release object yet).
-        env:
-          VERSION: ${{ steps.release_version.outputs.version }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Add the verified image to the panel mirror
         run: |
-          set -eu
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            echo "release $VERSION already exists; uploading assets only (notes/title/pre-release preserved)"
-            gh release upload "$VERSION" release_assets/* --clobber
+          mirror="$RUNNER_TEMP/mirror"
+          if git show-ref --verify --quiet refs/remotes/origin/firmware; then
+            git worktree add --detach "$mirror" origin/firmware
           else
-            gh release create "$VERSION" release_assets/* \
-              --title "OpenPuck $VERSION" \
-              --notes "OpenPuck Firmware Release
-
-          Version: ${VERSION}
-          Commit: ${GITHUB_SHA}
-
-          ### Files included:
-
-          - \`OpenPuck-*-standard.*\` — puck firmware (standard)
-          - \`OpenPuck-*-factory-reset.*\` — puck firmware (factory reset)
-          - \`ReversePuckFirmware-*.*\` — reverse-puck firmware (controller emulator)
-          - \`.uf2\` files for drag-and-drop flashing (BOOT/UF2 drive)
-          - \`.hex\` files for direct flashing workflows"
+            git worktree add --orphan -b firmware "$mirror"
           fi
-
-      - name: Mirror OpenPuck UF2s to the firmware branch
-        # The WebUSB panel's "update from a release" flow downloads these in-browser. GitHub's release-asset
-        # CDN (release-assets.githubusercontent.com) sends no CORS headers, so browsers cannot fetch release
-        # assets directly; raw.githubusercontent.com IS CORS-clean. Mirror the puck .uf2s onto the orphan
-        # `firmware` branch, where the panel fetches raw.githubusercontent.com/<repo>/firmware/<asset-name>.
-        # Isolated clone in a temp dir so the build tree (untracked artifacts, regenerated version header)
-        # can't leak into the mirror commit.
-        env:
-          VERSION: ${{ steps.release_version.outputs.version }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -eu
-          MIRROR="$(mktemp -d)/mirror"
-          REPO="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          if git ls-remote --exit-code "$REPO" refs/heads/firmware >/dev/null 2>&1; then
-            git clone --depth 1 --branch firmware "$REPO" "$MIRROR"
-          else
-            git init "$MIRROR"
-            git -C "$MIRROR" checkout --orphan firmware
-            git -C "$MIRROR" remote add origin "$REPO"
-            printf '%s\n' \
-              '# firmware mirror' '' \
-              'OpenPuck release `.uf2` files, mirrored from the GitHub release assets because' \
-              'raw.githubusercontent.com serves files WITH CORS headers while the release-asset CDN does' \
-              'not — this is what lets the WebUSB config panel download and flash releases in-browser.' \
-              'Maintained automatically by `.github/workflows/release.yml`; do not edit by hand.' \
-              > "$MIRROR/README.md"
+          python3 tools/release_uf2.py mirror "$VERSION" "$(git rev-parse --short=8 HEAD)" \
+            release_assets "$mirror"
+          git -C "$mirror" add -f -- "OpenPuck-$VERSION-standard.uf2" manifest.json
+          if ! git -C "$mirror" diff --cached --quiet; then
+            git -C "$mirror" -c user.name='github-actions[bot]' \
+              -c user.email='github-actions[bot]@users.noreply.github.com' \
+              commit -m "Mirror OpenPuck $VERSION for the panel"
+            git push origin "$(git -C "$mirror" rev-parse HEAD):refs/heads/firmware"
           fi
-          cp release_assets/OpenPuck-"${VERSION}"-*.uf2 "$MIRROR"/
-          # manifest.json: name -> {panelUpdate}. panelUpdate = the image embeds the FWUP_TAG capability
-          # string (fw_update.cpp), i.e. a puck running it can be updated FROM the panel. The panel badges
-          # releases whose images can't ("no panel updates") before the user flashes one.
-          ( cd "$MIRROR" && python3 - <<'PY'
-          import json, os, glob
-          m = {}
-          if os.path.exists("manifest.json"):
-              m = json.load(open("manifest.json"))
-          for f in sorted(glob.glob("OpenPuck-*.uf2")):
-              m[f] = {"panelUpdate": b"OPK-FWUP-v1" in open(f, "rb").read()}
-          json.dump(m, open("manifest.json", "w"), indent=1, sort_keys=True)
-          PY
-          )
-          git -C "$MIRROR" config user.name "github-actions[bot]"
-          git -C "$MIRROR" config user.email "github-actions[bot]@users.noreply.github.com"
-          git -C "$MIRROR" add -A
-          git -C "$MIRROR" commit -m "mirror OpenPuck ${VERSION} uf2s for the panel updater"
-          git -C "$MIRROR" push origin firmware

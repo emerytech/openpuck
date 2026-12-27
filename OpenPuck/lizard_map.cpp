@@ -158,6 +158,7 @@ void saveLizardMap()
 
 void loadLizardMap()
 {
+	bool loaded = false;
 	bool migrated = false;
 	File f(InternalFS);
 	if (f.open(LZ_FILE, FILE_O_READ)) {
@@ -170,8 +171,10 @@ void loadLizardMap()
 				int got =
 					f.read((uint8_t *)g_lizardMap.bindings,
 					       cnt * sizeof(LizardBinding));
-				if (got == (int)(cnt * sizeof(LizardBinding)))
+				if (got == (int)(cnt * sizeof(LizardBinding))) {
 					g_lizardMap.count = cnt;
+					loaded = true;
+				}
 			} else if (hdr[1] == 1u) {
 				static LizardBindingV1 old[LZ_MAX_BINDINGS];
 				int got = f.read((uint8_t *)old,
@@ -191,14 +194,15 @@ void loadLizardMap()
 							old[i].holdMask);
 					}
 					g_lizardMap.count = cnt;
+					loaded = true;
 					migrated = true;
 				}
 			}
 		}
 		f.close();
 	}
-	// If nothing loaded, install + persist defaults
-	if (g_lizardMap.count == 0) {
+	// A saved empty map is intentional, including after v1 migration.
+	if (!loaded) {
 		defaultLizardMap();
 		saveLizardMap();
 	} else if (migrated) {
