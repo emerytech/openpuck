@@ -277,10 +277,10 @@ In Xbox 360 mode, first return to Steam mode with **back-4 + A** on a PC; the
 Xbox USB layout has no configuration/update interface.
 
 A board already running OpenPuck (status protocol v15+) can be updated entirely from the
-[WebUSB configurator](https://safijari.github.io/openpuck/)'s **Firmware update** tab: drag-and-drop a
-`.uf2` (or click to browse), or pick a version from the built-in **releases list** — each release offers the
-standard build or, via its checkbox, the `-factory-reset` build (wipes settings + pairing once on first
-boot). Each entry shows the release's GitHub notes under a collapsible **release notes** toggle and, when
+WebUSB configurator's **Firmware update** tab. Drag a `.uf2` into the panel or pick a version from
+the built-in **releases list**. The Couchside fork ships the standard receiver image. If a release
+also offers a `-factory-reset` build, selecting that variant wipes settings and pairing on first boot.
+Each entry shows the release's GitHub notes under a collapsible **release notes** toggle and, when
 the release is marked as a pre-release on GitHub, a **pre-release** badge (un-marking it on GitHub removes
 the badge on the next list refresh; pre-releases are never suggested by the "update available" notice). A blocking modal shows download/transfer/verify/apply progress and reports the old → new build once
 the puck reconnects. Under the hood the panel extracts the app image from the `.uf2` and streams it over the
@@ -289,22 +289,31 @@ the firmware CRC32-verifies what landed and commits a one-page "apply on reboot"
 reboot copies staged→app from RAM (~5 s dark) and comes back up on the new firmware. See
 `OpenPuck/fw_update.h` for the design.
 
-> **Release downloads / the `firmware` branch:** GitHub's release-asset CDN sends no CORS headers, so the
-> browser cannot fetch release assets directly. The release workflow therefore mirrors every OpenPuck `.uf2`
-> onto the orphan **`firmware`** branch, and the panel downloads from
-> `raw.githubusercontent.com/safijari/openpuck/firmware/<asset>` (which is CORS-clean). If a release is
-> missing from the mirror, the panel falls back to opening the asset in a new tab for manual drag-and-drop.
-
-> **Release notes and the pre-release flag are owned by GitHub, not the workflow:** the release job uploads
-> its artifacts onto an existing release (`gh release upload --clobber`) and only authors a title/body when
-> it creates the release itself from a bare tag push. Notes written in the GitHub UI, a custom release
-> title, and the pre-release checkbox therefore survive the artifact build that follows publishing.
+The Couchside panel fetches release images from
+`raw.githubusercontent.com/emerytech/openpuck/firmware/<asset>` because the GitHub release CDN
+lacks CORS headers. If the mirror is unavailable, download the release asset and drag it into the panel.
 
 Failure safety: **nothing is armed until the staged image verifies in flash**, so a disconnect, error, or
 power cut during the transfer leaves the current firmware untouched. The apply step erases the app's vector
 page first and rewrites it last (first word dead-last), so even a power cut mid-apply leaves the board
 "app-less" — the resident UF2 bootloader then keeps it as the UF2BOOT drive for drag-and-drop recovery. A
 half-flashed, crash-looping state is not reachable.
+
+### Releasing Couchside receiver firmware
+
+1. After the reviewed changes land on `main` and CI passes, choose a new version above the
+   existing **emerytech/openpuck** tags. Local clones may also contain unrelated upstream tags.
+   Run `gh workflow run release.yml -R emerytech/openpuck --ref main -f version=0.9.41`
+   with the chosen version. Staging creates a CI artifact only. Merges and tag pushes never publish.
+2. Verify the run's commit SHA, download its standard artifact and run `shasum -a 256 -c SHA256SUMS.txt`
+   inside the extracted directory. Back up the pairing slots, flash that exact UF2 on test
+   hardware and confirm the version after reboot, preserved slots and wireless operation.
+3. Create a GitHub release draft in the fork for a **new** tag targeting the tested commit SHA.
+   Attach the tested UF2 and its `SHA256SUMS.txt`. Download the draft assets and compare them
+   byte for byte with the tested files before publishing. Leave previous releases intact.
+4. Publishing the stable release triggers the mirror job. Verify the public download and the
+   panel mirror against the tested checksum. The job checks the published image and adds it to
+   the `firmware` branch without rebuilding it or replacing existing images.
 
 ## 6. Factory reset (erase persistent storage)
 

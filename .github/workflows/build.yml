@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - main
-    tags:
-      - '[0-9]*.[0-9]*.[0-9]*'
   # Build every PR head commit and publish UF2 artifacts for reviewers.
   pull_request:
 
@@ -26,6 +24,9 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Check firmware staging and mirror safeguards
+        run: python3 tools/test-release-uf2.py
 
       - name: Set up Arduino CLI
         uses: arduino/setup-arduino-cli@v2
@@ -71,8 +72,8 @@ jobs:
             VERSION="${BASE_VERSION}-pr${PR_NUMBER_OR_ZERO}+${SHORT_SHA}"
             ARTIFACT_VERSION="${BASE_VERSION}-pr${PR_NUMBER_OR_ZERO}-${SHORT_SHA}"
           else
-            VERSION="${BASE_VERSION}"
-            ARTIFACT_VERSION="${BASE_VERSION}-${SHORT_SHA}"
+            VERSION="${BASE_VERSION}-dev"
+            ARTIFACT_VERSION="${BASE_VERSION}-dev-${SHORT_SHA}"
           fi
 
           echo "base_version=$BASE_VERSION" >> "$GITHUB_OUTPUT"
